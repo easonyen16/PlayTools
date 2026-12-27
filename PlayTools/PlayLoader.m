@@ -12,6 +12,8 @@
 #import <sys/utsname.h>
 #import "NSObject+Swizzle.h"
 #import <dlfcn.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
 
 @import MachO;
 
@@ -327,10 +329,58 @@ DYLD_INTERPOSE(pt_rename, rename)
 DYLD_INTERPOSE(pt_unlink, unlink)
 DYLD_INTERPOSE(pt_usleep, usleep)
 
+// On Macs without a built-in camera the only video device is often the iPhone
+// Continuity Camera, which connects on demand and whose uniqueID can go stale
+// between sessions. +[AVCaptureDevice deviceWithUniqueID:] then returns nil,
+// and many apps (e.g. Flutter's camera_avfoundation) force-unwrap that result
+// and crash. Fall back to the default device of the matching media type so the
+// app gets a usable camera instead of nil.
+static id (*pt_orig_deviceWithUniqueID)(Class, SEL, NSString *) = NULL;
+
+static id pt_defaultCaptureDevice(NSString *mediaType) {
+    Class avCaptureDevice = objc_getClass("AVCaptureDevice");
+    id device = ((id (*)(Class, SEL, NSString *))objc_msgSend)(
+        avCaptureDevice, sel_registerName("defaultDeviceWithMediaType:"), mediaType);
+    if (device != nil) {
+        return device;
+    }
+    NSArray *devices = ((NSArray * (*)(Class, SEL, NSString *))objc_msgSend)(
+        avCaptureDevice, sel_registerName("devicesWithMediaType:"), mediaType);
+    return devices.firstObject;
+}
+
+static id pt_deviceWithUniqueID(Class self, SEL _cmd, NSString *uniqueID) {
+    id device = pt_orig_deviceWithUniqueID(self, _cmd, uniqueID);
+    if (device != nil) {
+        return device;
+    }
+    BOOL isAudio = uniqueID != nil
+        && ([uniqueID rangeOfString:@"audio" options:NSCaseInsensitiveSearch].location != NSNotFound
+            || [uniqueID rangeOfString:@"microphone" options:NSCaseInsensitiveSearch].location != NSNotFound);
+    // AVMediaTypeVideo == "vide", AVMediaTypeAudio == "soun" (avoids linking AVFoundation)
+    id fallback = pt_defaultCaptureDevice(isAudio ? @"soun" : @"vide");
+    NSLog(@"[PC] AVCaptureDevice deviceWithUniqueID:%@ not found, falling back to %@", uniqueID, fallback);
+    return fallback;
+}
+
+static void pt_hookCaptureDeviceFallback(void) {
+    Class avCaptureDevice = objc_getClass("AVCaptureDevice");
+    if (avCaptureDevice == nil) {
+        return;
+    }
+    Method method = class_getClassMethod(avCaptureDevice, sel_registerName("deviceWithUniqueID:"));
+    if (method == NULL) {
+        return;
+    }
+    pt_orig_deviceWithUniqueID = (id (*)(Class, SEL, NSString *))method_getImplementation(method);
+    method_setImplementation(method, (IMP)pt_deviceWithUniqueID);
+}
+
 @implementation PlayLoader
 
 static void __attribute__((constructor)) initialize(void) {
     [PlayCover launch];
+    pt_hookCaptureDeviceFallback();
     
     if (ue_status == 0) {
         if (PlayInfo.isUnrealEngine) {
