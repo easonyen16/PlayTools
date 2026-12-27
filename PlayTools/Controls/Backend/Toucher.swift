@@ -26,9 +26,10 @@ class Toucher {
             if tid != nil {
                 return
             }
+            guard locateTarget(at: point) else {
+                return
+            }
             tid = -1
-            keyWindow = screen.keyWindow
-            keyView = keyWindow!.hitTest(point, with: nil)
         } else if tid == nil {
             return
         }
@@ -43,6 +44,23 @@ class Toucher {
         }
         DebugModel.instance.record(point: point, phase: phase, tid: recordId,
                                    description: actionName + "(" + keyName + ")")
+    }
+
+    /**
+     UIKit hit testing must run on the main thread. Flutter platform views (e.g. embedded web views)
+     call into the engine from `hitTest`, which aborts the process on any other thread.
+     The main thread must never wait synchronously on `PlayInput.touchQueue`, or this would deadlock.
+     */
+    static private func locateTarget(at point: CGPoint) -> Bool {
+        let locate = { () -> Bool in
+            guard let window = screen.keyWindow else {
+                return false
+            }
+            keyWindow = window
+            keyView = window.hitTest(point, with: nil)
+            return true
+        }
+        return Thread.isMainThread ? locate() : DispatchQueue.main.sync(execute: locate)
     }
 
     static func setupLogfile() {
